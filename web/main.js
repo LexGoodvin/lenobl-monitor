@@ -1,47 +1,44 @@
-document.addEventListener('DOMContentLoaded', () => {
-    const districts = document.querySelectorAll('.district');
-    const labelsLayer = document.getElementById('labels-layer');
-    const vectorsLayer = document.getElementById('vectors-layer');
+document.addEventListener('DOMContentLoaded', async () => {
     const popup = document.getElementById('context-popup');
     const popupTitle = document.getElementById('popup-title');
     const popupBody = document.getElementById('popup-body');
-    const btnSimDetect = document.getElementById('btn-sim-detect');
+    const threatVignette = document.getElementById('threat-vignette');
+    const threatBadge = document.getElementById('threat-badge');
+    const vectorsList = document.getElementById('vectors-list');
+    const eventsList = document.getElementById('events-list');
 
     let selectedDistrict = null;
     let currentState = { highlighted: {}, vectors: [], recent_events: [], general_threat: false };
 
-    // Автоматически расставляем текстовые подписи в центрах полигонов районов
-    districts.forEach(poly => {
-        const name = poly.dataset.name;
-        const bbox = poly.getBBox();
-        const text = document.createElementNS('http://w3.org', 'text');
-        text.setAttribute('x', bbox.x + bbox.width / 2);
-        text.setAttribute('y', bbox.y + bbox.height / 2);
-        text.setAttribute('class', 'district-label');
-        text.textContent = name;
-        labelsLayer.appendChild(text);
-
-        // Клик по району вызывает контекстное окно
-        poly.addEventListener('click', (e) => {
-            e.stopPropagation();
+    // Инициализация модуля карты
+    const map = new TacticalMap({
+        districtsLayerId: 'districts-layer',
+        labelsLayerId: 'labels-layer',
+        vectorsLayerId: 'vectors-layer',
+        gridLayerId: 'grid-layer',
+        onDistrictClick: (clientX, clientY, name) => {
             selectedDistrict = name;
-            showContextPopup(e.clientX, e.clientY, name);
-        });
+            showContextPopup(clientX, clientY, name);
+        }
     });
 
+    map.drawGrid();
+    await map.loadGeoJSON('districts.geojson');
+
+    // Управление контекстным окном района
     function showContextPopup(clientX, clientY, name) {
         const containerRect = document.querySelector('.map-container').getBoundingClientRect();
-        let left = clientX - containerRect.left + 12;
-        let top = clientY - containerRect.top + 12;
+        let left = clientX - containerRect.left + 14;
+        let top = clientY - containerRect.top + 14;
 
-        if (left + 250 > containerRect.width) left -= 260;
+        if (left + 255 > containerRect.width) left -= 265;
         if (top + 150 > containerRect.height) top -= 160;
 
         popup.style.left = `${left}px`;
         popup.style.top = `${top}px`;
         popupTitle.textContent = `${name} район`;
 
-        const detectedTime = currentState.highlighted[name];
+        const detectedTime = (currentState.highlighted || {})[name];
         if (detectedTime) {
             popupBody.innerHTML = `<span style="color:#ef4444;font-weight:bold;">● ОБНАРУЖЕН БПЛА</span><br>Время фиксации: ${detectedTime}`;
         } else {
@@ -51,20 +48,17 @@ document.addEventListener('DOMContentLoaded', () => {
         popup.classList.remove('hidden');
     }
 
-    document.getElementById('popup-close').addEventListener('click', () => {
-        popup.classList.add('hidden');
-    });
-
+    document.getElementById('popup-close').addEventListener('click', () => popup.classList.add('hidden'));
     document.addEventListener('click', (e) => {
-        if (!popup.contains(e.target)) {
-            popup.classList.add('hidden');
-        }
+        if (!popup.contains(e.target)) popup.classList.add('hidden');
     });
 
-    // Отправка тестового события на /event
+    // Отправка событий на сервер
     async function sendEvent(type, location = '') {
         const now = new Date();
-        const timeStr = now.toISOString().replace('T', ' ').substring(0, 19);
+        const pad = n => String(n).padStart(2, '0');
+        const timeStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+
         await fetch('/event', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -77,7 +71,7 @@ document.addEventListener('DOMContentLoaded', () => {
         fetchState();
     }
 
-    btnSimDetect.addEventListener('click', () => {
+    document.getElementById('btn-sim-detect').addEventListener('click', () => {
         if (selectedDistrict) {
             sendEvent('Обнаружен БПЛА', selectedDistrict);
             popup.classList.add('hidden');
@@ -92,68 +86,49 @@ document.addEventListener('DOMContentLoaded', () => {
         sendEvent('Отмена общей угрозы', 'Ленинградская область');
     });
 
-    // Получение актуального состояния с бэкенда
+    // Опрос состояния и обновление интерфейса
     async function fetchState() {
         try {
             const res = await fetch('/api/state');
             currentState = await res.json();
-            renderState();
+            renderUI();
         } catch (err) {
-            console.error('Ошибка опроса сервера:', err);
+            console.error('Ошибка связи с сервером:', err);
         }
     }
 
-    function renderState() {
-        // 1. Статус общей угрозы
-        const badge = document.getElementById('threat-badge');
+    function renderUI() {
+        // 1. Индикатор общей угрозы и виньетка экрана
         if (currentState.general_threat) {
-            badge.textContent = 'ВНИМАНИЕ: ОБЩАЯ УГРОЗА БПЛА';
-            badge.className = 'badge badge-danger';
+            threatBadge.textContent = 'ВНИМАНИЕ: ОБЩАЯ УГРОЗА БПЛА';
+            threatBadge.className = 'badge badge-danger';
+            threatVignette.classList.add('active');
         } else {
-            badge.textContent = 'ОБСТАНОВКА ШТАТНАЯ';
-            badge.className = 'badge badge-normal';
+            threatBadge.textContent = 'ОБСТАНОВКА ШТАТНАЯ';
+            threatBadge.className = 'badge badge-normal';
+            threatVignette.classList.remove('active');
         }
 
-        // 2. Подсветка районов
-        const hl = currentState.highlighted || {};
-        districts.forEach(poly => {
-            const name = poly.dataset.name;
-            if (hl[name]) {
-                poly.classList.add('alert');
-            } else {
-                poly.classList.remove('alert');
-            }
-        });
+        // 2. Обновление карты (подсветка + тактические стрелки)
+        map.updateHighlights(currentState.highlighted);
+        map.renderVectors(currentState.vectors);
 
-        // 3. Отрисовка векторов
-        vectorsLayer.innerHTML = '';
-        const vectorsList = document.getElementById('vectors-list');
+        // 3. Список активных векторов в сайдбаре
         vectorsList.innerHTML = '';
-
         const vectors = currentState.vectors || [];
         if (vectors.length === 0) {
-            vectorsList.innerHTML = '<li class="muted">Недостаточно точек для расчета вектора</li>';
+            vectorsList.innerHTML = '<li class="muted">Ожидание серии отметок (от 2 районов)</li>';
         } else {
             vectors.forEach(v => {
-                const isTrend = v.from.includes('(тренд)');
-                const line = document.createElementNS('http://w3.org', 'line');
-                line.setAttribute('x1', v.x1);
-                line.setAttribute('y1', v.y1);
-                line.setAttribute('x2', v.x2);
-                line.setAttribute('y2', v.y2);
-                line.setAttribute('class', isTrend ? 'vector-trend' : 'vector-line');
-                line.setAttribute('marker-end', isTrend ? 'url(#arrowhead-trend)' : 'url(#arrowhead)');
-                vectorsLayer.appendChild(line);
-
                 const li = document.createElement('li');
-                if (isTrend) li.className = 'danger';
-                li.textContent = `${v.from} → ${v.to} (точек: ${v.confidence})`;
+                li.className = 'danger';
+                const route = (v.districts || []).join(' → ');
+                li.innerHTML = `<strong>Цель #${v.id} • Азимут ${v.azimuth}°</strong><br><span class="muted">${route}</span>`;
                 vectorsList.appendChild(li);
             });
         }
 
         // 4. Журнал событий
-        const eventsList = document.getElementById('events-list');
         eventsList.innerHTML = '';
         (currentState.recent_events || []).forEach(ev => {
             const li = document.createElement('li');

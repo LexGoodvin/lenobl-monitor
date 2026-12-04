@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -15,14 +16,12 @@ import (
 	"time"
 )
 
-// Типы событий
 const (
 	EventGeneralThreat = "Общая угроза БПЛА"
 	EventUAVDetected   = "Обнаружен БПЛА"
 	EventThreatCancel  = "Отмена общей угрозы"
 )
 
-// Event представляет входящее JSON-событие
 type Event struct {
 	Type     string    `json:"событие"`
 	TimeStr  string    `json:"время события"`
@@ -30,65 +29,86 @@ type Event struct {
 	ParsedAt time.Time `json:"-"`
 }
 
-// Point хранит условные координаты центров районов (в системе координат SVG 0..1000)
 type Point struct {
 	X float64 `json:"x"`
 	Y float64 `json:"y"`
 }
 
-// Vector описывает рассчитанную траекторию движения
-type Vector struct {
-	FromDistrict string  `json:"from"`
-	ToDistrict   string  `json:"to"`
-	X1           float64 `json:"x1"`
-	Y1           float64 `json:"y1"`
-	X2           float64 `json:"x2"`
-	Y2           float64 `json:"y2"`
-	Confidence   int     `json:"confidence"` // Количество подтвержденных точек в цепочке
+// TrackCluster описывает отдельную цель и её уточняемый вектор
+type TrackCluster struct {
+	ID         int       `json:"id"`
+	Points     []Point   `json:"points"`
+	Districts  []string  `json:"districts"`
+	LastUpdate time.Time `json:"-"`
+	X1         float64   `json:"x1"`
+	Y1         float64   `json:"y1"`
+	X2         float64   `json:"x2"`
+	Y2         float64   `json:"y2"`
+	Azimuth    float64   `json:"azimuth"`
+	Confidence int       `json:"confidence"`
 }
 
-// MapState отправляется на фронтенд
 type MapState struct {
-	GeneralThreat bool               `json:"general_threat"`
-	Highlighted   map[string]string  `json:"highlighted"` // Район -> время последнего обнаружения
-	Vectors       []Vector           `json:"vectors"`
-	RecentEvents  []Event            `json:"recent_events"`
+	GeneralThreat bool              `json:"general_threat"`
+	Highlighted   map[string]string `json:"highlighted"`
+	Vectors       []TrackCluster    `json:"vectors"`
+	RecentEvents  []Event           `json:"recent_events"`
+}
+
+// GeoJSON структуры для парсинга контуров районов OSM
+type GeoJSONCollection struct {
+	Type     string           `json:"type"`
+	Features []GeoJSONFeature `json:"features"`
+}
+
+type GeoJSONFeature struct {
+	Type       string                 `json:"type"`
+	Properties map[string]interface{} `json:"properties"`
+	Geometry   GeoJSONGeometry        `json:"geometry"`
+}
+
+type GeoJSONGeometry struct {
+	Type        string          `json:"type"`
+	Coordinates json.RawMessage `json:"coordinates"`
 }
 
 var (
-	stateMu       sync.RWMutex
-	generalThreat bool
-	highlighted   = make(map[string]time.Time)
-	detections    []Event
-	recentEvents  []Event
+	stateMu         sync.RWMutex
+	generalThreat   bool
+	highlighted     = make(map[string]time.Time)
+	detections      []Event
+	recentEvents    []Event
+	districtCenters = make(map[string]Point)
 )
 
-// Координаты центров районов ЛО для построения векторов (соответствуют SVG в index.html)
-var districtCenters = map[string]Point{
-	"Выборгский":       {X: 230, Y: 180},
-	"Приозерский":      {X: 370, Y: 140},
-	"Всеволожский":     {X: 430, Y: 310},
-	"Кировский":        {X: 520, Y: 380},
-	"Волховский":       {X: 620, Y: 350},
-	"Лодейнопольский":  {X: 750, Y: 250},
-	"Подпорожский":     {X: 880, Y: 200},
-	"Тихвинский":       {X: 780, Y: 430},
-	"Бокситогорский":   {X: 850, Y: 550},
-	"Киришский":        {X: 610, Y: 500},
-	"Тосненский":       {X: 480, Y: 470},
-	"Гатчинский":       {X: 370, Y: 460},
-	"Ломоносовский":    {X: 280, Y: 390},
-	"Кингисеппский":    {X: 160, Y: 430},
-	"Сланцевский":      {X: 140, Y: 540},
-	"Волосовский":      {X: 260, Y: 480},
-	"Лужский":          {X: 330, Y: 610},
+// Границы проекции Ленинградской области (Lon: 27.6..35.8, Lat: 58.4..61.3)
+const (
+	minLon = 27.6
+	maxLon = 35.8
+	minLat = 58.35
+	maxLat = 61.35
+	svgW   = 1000.0
+	svgH   = 720.0
+)
+
+// lonLatToSVG переводит географические координаты в SVG с учетом косинуса широты (~60° с.ш.)
+func lonLatToSVG(lon, lat float64) Point {
+	cosLat := math.Cos(59.8 * math.Pi / 180.0)
+	scaleX := svgW / ((maxLon - minLon) * cosLat)
+	scaleY := svgH / (maxLat - minLat)
+	scale := math.Min(scaleX, scaleY)
+
+	x := (lon-minLon)*cosLat*scale + 25
+	y := (maxLat-lat)*scale + 15
+	return Point{X: math.Round(x*10) / 10, Y: math.Round(y*10) / 10}
 }
 
 func main() {
+	initDistrictCenters()
+
 	port := resolvePort("config.ini", 8080)
 	log.Printf("Сервис запускается на порту %d...", port)
 
-	// Запускаем фоновый мониторинг event.log
 	go watchEventLog("event.log")
 
 	mux := http.NewServeMux()
@@ -97,13 +117,71 @@ func main() {
 	mux.HandleFunc("/event", handlePostEvent)
 
 	addr := fmt.Sprintf(":%d", port)
-	log.Printf("Веб-интерфейс доступен по адресу: http://localhost%s", addr)
+	log.Printf("Веб-интерфейс: http://localhost%s", addr)
 	if err := http.ListenAndServe(addr, mux); err != nil {
 		log.Fatalf("Ошибка запуска сервера: %v", err)
 	}
 }
 
-// resolvePort читает порт из config.ini или ищет свободный начиная с defaultPort
+// initDistrictCenters вычисляет центроиды из embedded districts.geojson
+func initDistrictCenters() {
+	data, err := webFiles.ReadFile("web/districts.geojson")
+	if err != nil {
+		log.Printf("Внимание: web/districts.geojson не найден: %v", err)
+		return
+	}
+
+	var col GeoJSONCollection
+	if err := json.Unmarshal(data, &col); err != nil {
+		log.Printf("Ошибка парсинга GeoJSON: %v", err)
+		return
+	}
+
+	for _, feat := range col.Features {
+		name, _ := feat.Properties["name"].(string)
+		if name == "" {
+			continue
+		}
+		var sumX, sumY float64
+		var count float64
+
+		addRing := func(ring [][]float64) {
+			for _, pt := range ring {
+				if len(pt) >= 2 {
+					p := lonLatToSVG(pt[0], pt[1])
+					sumX += p.X
+					sumY += p.Y
+					count++
+				}
+			}
+		}
+
+		if feat.Geometry.Type == "Polygon" {
+			var poly [][][]float64
+			if json.Unmarshal(feat.Geometry.Coordinates, &poly) == nil && len(poly) > 0 {
+				addRing(poly[0])
+			}
+		} else if feat.Geometry.Type == "MultiPolygon" {
+			var mpoly [][][][]float64
+			if json.Unmarshal(feat.Geometry.Coordinates, &mpoly) == nil {
+				for _, poly := range mpoly {
+					if len(poly) > 0 {
+						addRing(poly[0])
+					}
+				}
+			}
+		}
+
+		if count > 0 {
+			districtCenters[name] = Point{
+				X: math.Round((sumX/count)*10) / 10,
+				Y: math.Round((sumY/count)*10) / 10,
+			}
+		}
+	}
+	log.Printf("Загружено гео-центров районов: %d", len(districtCenters))
+}
+
 func resolvePort(filename string, defaultPort int) int {
 	port := defaultPort
 	if data, err := os.ReadFile(filename); err == nil {
@@ -117,30 +195,23 @@ func resolvePort(filename string, defaultPort int) int {
 		}
 	}
 
-	// Проверяем доступность порта, если занят — инкрементируем
 	for {
 		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
 		if err == nil {
 			ln.Close()
 			break
 		}
-		log.Printf("Порт %d занят, пробуем %d...", port, port+1)
 		port++
 	}
 
-	// Записываем актуальный порт в config.ini
 	content := fmt.Sprintf("[server]\nport=%d\n", port)
-	if err := os.WriteFile(filename, []byte(content), 0644); err != nil {
-		log.Printf("Не удалось записать %s: %v", filename, err)
-	}
+	_ = os.WriteFile(filename, []byte(content), 0644)
 	return port
 }
 
-// watchEventLog читает существующий event.log и отслеживает появление новых строк
 func watchEventLog(filename string) {
 	file, err := os.OpenFile(filename, os.O_CREATE|os.O_RDONLY, 0644)
 	if err != nil {
-		log.Printf("Ошибка открытия %s: %v", filename, err)
 		return
 	}
 	defer file.Close()
@@ -149,20 +220,18 @@ func watchEventLog(filename string) {
 	for {
 		line, err := reader.ReadString('\n')
 		if len(line) > 0 {
-			processRawLine(strings.TrimSpace(line), false)
+			processRawLine(strings.TrimSpace(line))
 		}
 		if err == io.EOF {
-			time.Sleep(500 * time.Millisecond)
+			time.Sleep(400 * time.Millisecond)
 			continue
 		}
 		if err != nil {
-			log.Printf("Ошибка чтения %s: %v", filename, err)
 			time.Sleep(1 * time.Second)
 		}
 	}
 }
 
-// handlePostEvent принимает JSON по HTTP и дописывает его в event.log
 func handlePostEvent(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -180,7 +249,6 @@ func handlePostEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Записываем в файл (watcher подхватит или сразу применим)
 	f, err := os.OpenFile("event.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err == nil {
 		f.WriteString(strings.TrimSpace(string(body)) + "\n")
@@ -192,13 +260,12 @@ func handlePostEvent(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte(`{"status":"ok"}`))
 }
 
-func processRawLine(line string, _ bool) {
+func processRawLine(line string) {
 	if line == "" {
 		return
 	}
 	var ev Event
 	if err := json.Unmarshal([]byte(line), &ev); err != nil {
-		log.Printf("Пропущена некорректная строка лога: %s", line)
 		return
 	}
 
@@ -215,8 +282,8 @@ func processRawLine(line string, _ bool) {
 	defer stateMu.Unlock()
 
 	recentEvents = append([]Event{ev}, recentEvents...)
-	if len(recentEvents) > 30 {
-		recentEvents = recentEvents[:30]
+	if len(recentEvents) > 40 {
+		recentEvents = recentEvents[:40]
 	}
 
 	switch ev.Type {
@@ -234,7 +301,6 @@ func processRawLine(line string, _ bool) {
 	}
 }
 
-// handleGetState возвращает текущее состояние карты и рассчитанные векторы
 func handleGetState(w http.ResponseWriter, r *http.Request) {
 	stateMu.RLock()
 	defer stateMu.RUnlock()
@@ -247,7 +313,7 @@ func handleGetState(w http.ResponseWriter, r *http.Request) {
 	resp := MapState{
 		GeneralThreat: generalThreat,
 		Highlighted:   hlMap,
-		Vectors:       calculateVectors(detections),
+		Vectors:       buildRefinedVectors(detections),
 		RecentEvents:  recentEvents,
 	}
 
@@ -255,54 +321,105 @@ func handleGetState(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(resp)
 }
 
-// calculateVectors строит и уточняет векторы по цепочке последовательных обнаружений
-func calculateVectors(evs []Event) []Vector {
+// buildRefinedVectors группирует события в треки и уточняет направление вектора атаки
+func buildRefinedVectors(evs []Event) []TrackCluster {
 	if len(evs) < 2 {
 		return nil
 	}
 
-	// Убираем дубликаты подряд в одном и том же районе
-	var chain []Event
-	for _, e := range evs {
-		if len(chain) == 0 || chain[len(chain)-1].Location != e.Location {
-			chain = append(chain, e)
+	var clusters []*TrackCluster
+	const maxDistSVG = 240.0 // Максимальная дистанция между соседними отметками одного БПЛА
+	const maxTimeGap = 35 * time.Minute
+
+	for _, ev := range evs {
+		pt, ok := districtCenters[ev.Location]
+		if !ok {
+			continue
+		}
+
+		var bestCluster *TrackCluster
+		bestScore := math.MaxFloat64
+
+		for _, c := range clusters {
+			lastPt := c.Points[len(c.Points)-1]
+			lastDistrict := c.Districts[len(c.Districts)-1]
+
+			// Повтор в том же районе просто обновляет время
+			if lastDistrict == ev.Location && ev.ParsedAt.Sub(c.LastUpdate) <= maxTimeGap {
+				c.LastUpdate = ev.ParsedAt
+				bestCluster = c
+				break
+			}
+
+			dt := ev.ParsedAt.Sub(c.LastUpdate)
+			if dt < 0 || dt > maxTimeGap {
+				continue
+			}
+
+			dist := math.Hypot(pt.X-lastPt.X, pt.Y-lastPt.Y)
+			if dist <= maxDistSVG && dist < bestScore {
+				bestScore = dist
+				bestCluster = c
+			}
+		}
+
+		if bestCluster == nil {
+			clusters = append(clusters, &TrackCluster{
+				ID:         len(clusters) + 1,
+				Points:     []Point{pt},
+				Districts:  []string{ev.Location},
+				LastUpdate: ev.ParsedAt,
+			})
+		} else if bestCluster.Districts[len(bestCluster.Districts)-1] != ev.Location {
+			bestCluster.Points = append(bestCluster.Points, pt)
+			bestCluster.Districts = append(bestCluster.Districts, ev.Location)
+			bestCluster.LastUpdate = ev.ParsedAt
 		}
 	}
-	if len(chain) < 2 {
-		return nil
+
+	var result []TrackCluster
+	for _, c := range clusters {
+		if len(c.Points) < 2 {
+			continue
+		}
+		refineTrajectory(c)
+		result = append(result, *c)
+	}
+	return result
+}
+
+// refineTrajectory уточняет вектор с учетом всех точек трека (взвешенное сглаживание к последней точке)
+func refineTrajectory(c *TrackCluster) {
+	n := len(c.Points)
+	pFirst := c.Points[0]
+	pLast := c.Points[n-1]
+
+	if n == 2 {
+		c.X1, c.Y1 = pFirst.X, pFirst.Y
+		c.X2, c.Y2 = pLast.X, pLast.Y
+	} else {
+		// Уточняем начальную опорную точку через взвешенный центр предыдущих точек,
+		// чтобы вектор сглаживал зигзаги и точнее указывал текущее направление прорыва
+		var sumX, sumY, wSum float64
+		for i := 0; i < n-1; i++ {
+			weight := float64(i + 1)
+			sumX += c.Points[i].X * weight
+			sumY += c.Points[i].Y * weight
+			wSum += weight
+		}
+		c.X1 = math.Round((sumX/wSum)*10) / 10
+		c.Y1 = math.Round((sumY/wSum)*10) / 10
+		c.X2 = pLast.X
+		c.Y2 = pLast.Y
 	}
 
-	var vectors []Vector
-	// Строим уточненный вектор от первой точки цепочки к последней (сглаживание траектории)
-	// и промежуточные сегменты для наглядности
-	for i := 0; i < len(chain)-1; i++ {
-		p1 := districtCenters[chain[i].Location]
-		p2 := districtCenters[chain[i+1].Location]
-		vectors = append(vectors, Vector{
-			FromDistrict: chain[i].Location,
-			ToDistrict:   chain[i+1].Location,
-			X1:           p1.X,
-			Y1:           p1.Y,
-			X2:           p2.X,
-			Y2:           p2.Y,
-			Confidence:   i + 2,
-		})
+	dx := c.X2 - c.X1
+	dy := c.Y2 - c.Y1
+	// Азимут в градусах (0° = Север, 90° = Восток)
+	deg := math.Atan2(dx, -dy) * 180.0 / math.Pi
+	if deg < 0 {
+		deg += 360.0
 	}
-
-	// Если точек >= 3, добавляем главный результирующий (уточненный) вектор через линейную регрессию / тренд
-	if len(chain) >= 3 {
-		start := districtCenters[chain[0].Location]
-		end := districtCenters[chain[len(chain)-1].Location]
-		vectors = append(vectors, Vector{
-			FromDistrict: chain[0].Location + " (тренд)",
-			ToDistrict:   chain[len(chain)-1].Location,
-			X1:           start.X,
-			Y1:           start.Y,
-			X2:           end.X,
-			Y2:           end.Y,
-			Confidence:   len(chain),
-		})
-	}
-
-	return vectors
+	c.Azimuth = math.Round(deg)
+	c.Confidence = n
 }

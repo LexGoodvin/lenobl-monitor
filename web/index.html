@@ -7,10 +7,13 @@
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
+    <!-- Красная рамка вокруг экрана при общей угрозе -->
+    <div id="threat-vignette" class="threat-vignette"></div>
+
     <header class="topbar">
         <div class="brand">
             <span class="pulse-dot"></span>
-            <h1>МОНИТОРИНГ ВОЗДУШНОЙ ОБСТАНОВКИ // ЛО</h1>
+            <h1>МОНИТОРИНГ ВОЗДУШНОЙ ОБСТАНОВКИ // ЛЕНИНГРАДСКАЯ ОБЛАСТЬ</h1>
         </div>
         <div id="threat-badge" class="badge badge-normal">ОБСТАНОВКА ШТАТНАЯ</div>
     </header>
@@ -19,39 +22,32 @@
         <section class="map-container">
             <svg id="lo-map" viewBox="0 0 1000 720" xmlns="http://w3.org">
                 <defs>
-                    <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="8" refY="3.5" orient="auto">
-                        <polygon points="0 0, 10 3.5, 0 7" fill="#38bdf8" />
-                    </marker>
-                    <marker id="arrowhead-trend" markerWidth="12" markerHeight="9" refX="10" refY="4.5" orient="auto">
-                        <polygon points="0 0, 12 4.5, 0 9" fill="#f43f5e" />
-                    </marker>
+                    <!-- Градиент тела тактической стрелки -->
+                    <linearGradient id="attack-arrow-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+                        <stop offset="0%" stop-color="#f43f5e" stop-opacity="0.15" />
+                        <stop offset="65%" stop-color="#ef4444" stop-opacity="0.75" />
+                        <stop offset="100%" stop-color="#ff2a2a" stop-opacity="0.98" />
+                    </linearGradient>
+                    <!-- Свечение тактической стрелки -->
+                    <filter id="arrow-glow" x="-20%" y="-20%" width="140%" height="140%">
+                        <feGaussianBlur stdDeviation="3" result="blur" />
+                        <feMerge>
+                            <feMergeNode in="blur" />
+                            <feMergeNode in="SourceGraphic" />
+                        </feMerge>
+                    </filter>
                 </defs>
 
-                <!-- Слой районов Ленинградской области -->
-                <g id="districts-layer">
-                    <polygon class="district" data-name="Выборгский" points="140,90 310,70 330,240 240,270 160,210" />
-                    <polygon class="district" data-name="Приозерский" points="310,70 430,80 440,230 330,240" />
-                    <polygon class="district" data-name="Всеволожский" points="330,240 440,230 480,350 380,360" />
-                    <polygon class="district" data-name="Ломоносовский" points="210,350 340,360 330,430 220,420" />
-                    <polygon class="district" data-name="Кингисеппский" points="100,370 210,350 220,480 110,490" />
-                    <polygon class="district" data-name="Сланцевский" points="100,490 200,480 200,600 90,590" />
-                    <polygon class="district" data-name="Волосовский" points="200,420 330,430 320,530 200,520" />
-                    <polygon class="district" data-name="Гатчинский" points="330,390 430,390 430,520 320,530" />
-                    <polygon class="district" data-name="Лужский" points="230,530 410,530 400,680 220,670" />
-                    <polygon class="district" data-name="Тосненский" points="430,410 540,410 540,540 430,520" />
-                    <polygon class="district" data-name="Кировский" points="480,340 580,340 570,420 460,410" />
-                    <polygon class="district" data-name="Волховский" points="580,280 690,280 680,430 570,420" />
-                    <polygon class="district" data-name="Киришский" points="540,430 680,430 670,560 540,540" />
-                    <polygon class="district" data-name="Лодейнопольский" points="690,190 820,180 810,320 690,310" />
-                    <polygon class="district" data-name="Подпорожский" points="820,130 960,130 950,290 810,280" />
-                    <polygon class="district" data-name="Тихвинский" points="690,320 860,320 850,490 680,480" />
-                    <polygon class="district" data-name="Бокситогорский" points="730,490 940,490 930,630 720,620" />
-                </g>
+                <!-- Координатная сетка фона -->
+                <g id="grid-layer"></g>
+
+                <!-- Слой географических контуров районов (заполняется из districts.geojson) -->
+                <g id="districts-layer"></g>
 
                 <!-- Слой подписей районов -->
                 <g id="labels-layer"></g>
 
-                <!-- Слой векторов движения -->
+                <!-- Слой тактических стрелок (векторов атаки) -->
                 <g id="vectors-layer"></g>
             </svg>
 
@@ -65,14 +61,14 @@
                     Статус: Норма
                 </div>
                 <div class="popup-actions">
-                    <button id="btn-sim-detect" class="btn-blue">Симулировать БПЛА здесь</button>
+                    <button id="btn-sim-detect" class="btn-blue">Зафиксировать БПЛА здесь</button>
                 </div>
             </div>
         </section>
 
         <aside class="sidebar">
             <div class="panel">
-                <h2>Управление симуляцией</h2>
+                <h2>Управление обстановкой</h2>
                 <div class="btn-group">
                     <button id="btn-threat-on" class="btn-warn">Общая угроза</button>
                     <button id="btn-threat-off" class="btn-outline">Отмена угрозы</button>
@@ -80,9 +76,9 @@
             </div>
 
             <div class="panel">
-                <h2>Активные векторы</h2>
+                <h2>Векторы движения целей</h2>
                 <ul id="vectors-list" class="log-list">
-                    <li class="muted">Недостаточно точек для расчета вектора</li>
+                    <li class="muted">Ожидание серии отметок (от 2 районов)</li>
                 </ul>
             </div>
 
@@ -93,6 +89,7 @@
         </aside>
     </main>
 
+    <script src="map.js"></script>
     <script src="main.js"></script>
 </body>
 </html>
